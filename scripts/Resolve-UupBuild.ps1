@@ -81,7 +81,7 @@ if (-not $buildNo) {
 # --- expand the edition selections against the build -------------------------
 # 'all' resolves to the build's own checkbox set, so the image always carries
 # every edition the build offers at run time.
-$editionsList = Resolve-UupEditionList -EditionsInput $Editions -Guid $found.guid -Language $language
+$editionsList = @(Resolve-UupEditionList -EditionsInput $Editions -Guid $found.guid -Language $language)
 if ($editionsList.Count -eq 0) { Fail 'editions input is empty - provide at least one edition (or "all")' }
 $virtualList = @(Resolve-UupVirtualEditionList -VirtualInput $VirtualEditions -Guid $found.guid -Language $language)
 Write-Log ("Editions        : {0}" -f ($editionsList -join ', '))

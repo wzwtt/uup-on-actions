@@ -396,7 +396,7 @@ function ConvertFrom-OptionsText {
     $result = [ordered]@{}
     if (-not $Text -or -not $Text.Trim()) { return $result }
     $lineNo = 0
-    foreach ($line in ($Text -split "`r?`n")) {
+    foreach ($line in ($Text -split '\r?\n|;(?=\s*[a-zA-Z_]\w*\s*=)')) {
         $lineNo++
         $l = $line.Trim()
         if (-not $l) { continue }
@@ -405,6 +405,7 @@ function ConvertFrom-OptionsText {
         if ($idx -lt 1) { Fail ("options line {0} is not in Key=Value form: '{1}'" -f $lineNo, $l) }
         $key = $l.Substring(0, $idx).Trim().ToLowerInvariant()
         $val = $l.Substring($idx + 1).Trim()
+        if ($key -eq 'vdeletesource') { $key = 'vdeletedsource' } # converter spelling
         if (-not $schema.Contains($key)) {
             $valid = ($schema.Keys | Sort-Object) -join ', '
             Fail ("Unknown options key '{0}' (line {1}). Valid keys: {2}" -f $key, $lineNo, $valid)
@@ -863,6 +864,11 @@ function Get-UupTag {
     if ($VirtualEditions) { $virtual = @($VirtualEditions | Where-Object { $_ }) }
     if ($virtual.Count -gt 0) { $tag += '+ve' }
 
+    if ($virtual.Count -and ($virtual -join ',') -notin @('all','*')) {
+        $selection = ($virtual | ForEach-Object { $_.ToLowerInvariant() } | Sort-Object -Unique) -join ','
+        $tag += '-' + (Get-ShortHash $selection 12)
+    }
+
     # Options that deviate from the default combination produce a hash suffix
     $defaults = Get-UupDefaultOptions
     $schema = Get-UupOptionSchema
@@ -881,6 +887,79 @@ function Get-UupTag {
         $suffix = $TagSuffix.Trim() -replace '[^A-Za-z0-9._-]', '-'
         $tag += '-' + $suffix
     }
+    if ($tag -notmatch '^[a-z0-9][a-z0-9._+-]*$' -or $tag -match '\.\.|\.$|\.lock$') { Fail "Invalid release tag: $tag" }
     return $tag
 }
 
+function Get-ExpectedImageCount($State) {
+    $virtual = @($State.virtualEditions | Where-Object { $_ }).Count
+    if ($virtual -and (ConvertTo-Bool $State.options.vdeletedsource)) { return $virtual }
+    return @($State.editions).Count + $virtual
+}
+
+function Get-EfiLoader([string]$Arch) {
+    switch (Get-NormalizedArch $Arch) {
+        amd64 { 'bootx64.efi' }
+        arm64 { 'bootaa64.efi' }
+        x86   { 'bootia32.efi' }
+    }
+}
+
+function Test-UupReleaseReady($Release) {
+    if (!$Release) { return $false }
+    if ($Release.body -match '(?im)^- \*\*ISO image \(buzzheavier\):\*\* https://buzzheavier\.com/[a-z0-9_-]+\s*$') { return $true }
+    if ($Release.body -match 'Split volumes \(release assets\):\*\* (\d+) file\(s\).*?`([^`]+\.7z\.)001`') {
+        $count = [int]$Matches[1]
+        $prefix = $Matches[2]
+        $names = @($Release.assets | Where-Object { $_.state -eq 'uploaded' -and $_.size -gt 0 } | ForEach-Object name)
+        if ($count -lt 1 -or $count -gt $names.Count) { return $false }
+        for ($n=1; $n -le $count; $n++) {
+            if (($prefix + $n.ToString('000')) -notin $names) { return $false }
+        }
+        return $true
+    }
+    return ($Release.body -notmatch 'Mirror upload failed for this run|## Download')
+}
+
+function Get-UupRelease([string]$Tag) {
+    $json = & gh release view $Tag --json body,assets,isDraft,isPrerelease,url 2>&1
+    if ($LASTEXITCODE -eq 0) { return ($json | ConvertFrom-Json) }
+    if ("$json" -match 'release not found|HTTP 404') { return $null }
+    throw "Cannot determine release status for $Tag ($json)"
+}
+
+function Set-IniValue {
+    param([string]$Text, [string]$Section, [string]$Key, [string]$Value)
+    # $Section comes WITH its brackets, e.g. '[convert-UUP]'
+    $pattern = ('(?ms)({0}[^\[]*?^\s*{1}\s*)=[ \t]*[^\r\n]*' -f [regex]::Escape($Section), [regex]::Escape($Key))
+    if ($Text -match $pattern) {
+        return [regex]::Replace($Text, $pattern, ('$1= ' + $Value.Replace('$','$$')), [System.Text.RegularExpressions.RegexOptions]::None)
+    }
+    Write-LogWarn ("ini key '{0}' in {1} not found - value not written ({2}={3})" -f $Key, $Section, $Key, $Value)
+    return $Text
+}
+
+function Set-UupIniOptions([string]$Ini, $Options) {
+    # Apply every user option that has an ini target
+    $schema = Get-UupOptionSchema
+    foreach ($prop in $Options.PSObject.Properties) {
+        $k = $prop.Name
+        $s = $schema[$k]
+        if (-not $s -or -not $s.ini) { continue }   # workflow-only key
+        if ($k -eq 'esd') { continue }              # handled above
+        $iniKey = ($s.ini.Split('.')) | Select-Object -Last 1
+        $section = '[' + (($s.ini.Split('.'))[0].TrimStart('[').TrimEnd(']')) + ']'
+        $val = ([string]$prop.Value).Trim()
+        if ($s.bool) { $val = $(if (ConvertTo-Bool $val) { '1' } else { '0' }) }
+        $ini = Set-IniValue $ini $section $iniKey $val
+    }
+    return $Ini
+}
+
+function Get-VerifiedMirrorUrl($Data, [string]$Sha) {
+    if ($Data.id -notmatch '^[a-z0-9_-]+$') { throw 'Missing or invalid mirror id' }
+    if ($Data.PSObject.Properties['sha256'] -and $Data.sha256 -and $Data.sha256 -ne $Sha) {
+        throw 'Remote SHA256 mismatch'
+    }
+    return "https://buzzheavier.com/$($Data.id)"
+}

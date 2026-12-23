@@ -29,14 +29,14 @@ if (-not $WorkDir) {
     else { $WorkDir = (Join-Path (Get-Location) '.temp\uupwork') }
 }
 if ($WorkDir -match ' ') { Fail "Working directory '$WorkDir' must not contain spaces (uupdump scripts refuse them)." }
-if (Test-Path -LiteralPath $WorkDir) {
-    Write-Log "Cleaning existing working directory $WorkDir"
-    Remove-Item -LiteralPath $WorkDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
-Write-Log ("Working directory: {0}" -f $WorkDir)
-
 $state = Get-State
+if (Test-Path -LiteralPath $WorkDir) {
+    $item = Get-Item -Force -LiteralPath $WorkDir
+    if (!$item.PSIsContainer -or !$item.Parent -or $item.LinkType -or
+        (Get-ChildItem -LiteralPath $WorkDir -Force | Select-Object -First 1)) {
+        Fail "Choose an empty working directory. Refusing to overwrite $WorkDir"
+    }
+} else { [void][IO.Directory]::CreateDirectory($WorkDir) }
 $guid = $state.guid
 $language = $state.language
 $editions = @($state.editions)
@@ -87,17 +87,6 @@ Write-LogOk 'Package generated and extracted'
 $iniPath = Join-Path $WorkDir 'ConvertConfig.ini'
 $ini = Get-Content -LiteralPath $iniPath -Raw -Encoding Default
 
-function Set-IniValue {
-    param([string]$Text, [string]$Section, [string]$Key, [string]$Value)
-    # $Section comes WITH its brackets, e.g. '[convert-UUP]'
-    $pattern = ('(?ms)({0}[^\[]*?^\s*{1}\s*)=\s*[^\r\n]*' -f [regex]::Escape($Section), [regex]::Escape($Key))
-    if ($Text -match $pattern) {
-        return [regex]::Replace($Text, $pattern, ('$1= ' + $Value), [System.Text.RegularExpressions.RegexOptions]::None)
-    }
-    Write-LogWarn ("ini key '{0}' in {1} not found - value not written ({2}={3})" -f $Key, $Section, $Key, $Value)
-    return $Text
-}
-
 $ini = Set-IniValue $ini '[convert-UUP]' 'AutoExit' '1'
 $ini = Set-IniValue $ini '[convert-UUP]' 'AutoStart' '1'
 if ($virtual.Count -gt 0) { $ini = Set-IniValue $ini '[convert-UUP]' 'StartVirtual' '1' } else { $ini = Set-IniValue $ini '[convert-UUP]' 'StartVirtual' '0' }
@@ -105,18 +94,7 @@ $ini = Set-IniValue $ini '[convert-UUP]' 'wim2esd' ($(if ($esd) { '1' } else { '
 $ini = Set-IniValue $ini '[create_virtual_editions]' 'vwim2esd' ($(if ($esd) { '1' } else { '0' }))
 if ($virtual.Count -gt 0) { $ini = Set-IniValue $ini '[create_virtual_editions]' 'vAutoStart' '1' }
 
-# Apply every user option that has an ini target
-$schema = Get-UupOptionSchema
-foreach ($k in $options.Keys) {
-    $s = $schema[$k]
-    if (-not $s -or -not $s.ini) { continue }   # workflow-only key
-    if ($k -eq 'esd') { continue }              # handled above
-    $iniKey = ($s.ini.Split('.')) | Select-Object -Last 1
-    $section = '[' + (($s.ini.Split('.'))[0].TrimStart('[').TrimEnd(']')) + ']'
-    $val = ([string]$options[$k]).Trim()
-    if ($s.bool) { $val = $(if (ConvertTo-Bool $val) { '1' } else { '0' }) }
-    $ini = Set-IniValue $ini $section $iniKey $val
-}
+$ini = Set-UupIniOptions $ini $options
 Set-Content -LiteralPath $iniPath -Value $ini -Encoding Default
 Write-LogOk 'ConvertConfig.ini patched (AutoExit=1, AutoStart=1, unattended)'
 
@@ -223,6 +201,7 @@ if (Test-Path -LiteralPath $convListPath) {
     }
     foreach ($e in $convEntries) {
         if (-not $e.url -or -not $e.out) { continue }
+        if ($e.out -notmatch '^[\w.-]+$' -or $e.out -in '.', '..' -or $e.url -notmatch '^https://') { Fail 'Unsafe converter entry' }
         $target = Join-Path $filesDir $e.out
         if ((Test-Path -LiteralPath $target) -and $e.sum -and ((Get-FileSha256 $target) -eq $e.sum)) {
             Write-Log ("{0} already present, hash OK - skipping" -f $e.out)

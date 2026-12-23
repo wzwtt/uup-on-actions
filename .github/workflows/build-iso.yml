@@ -98,28 +98,27 @@ on:
         required: true
         default: release
       options:
-        description: 'Advanced: multi-line Key=Value overrides (see README for the full key list)'
+        description: 'Separate options with ; e.g. cleanup=true;netfx3=true'
         required: false
         default: ''
   workflow_call:
     inputs:
+      expected_tag:
+        type: string
+        default: ''
       build:
         description: '<category> | <category>@<ring> | <ring> | <build number> | <GUID> | uupdump URL'
         type: string
         required: true
-        default: 'retail'
       arch:
         type: string
         required: true
-        default: 'amd64'
       language:
         type: string
         required: true
-        default: 'zh-cn'
       editions:
         type: string
         required: true
-        default: 'professional'
       virtual_editions:
         type: string
         required: false
@@ -127,19 +126,15 @@ on:
       esd:
         type: boolean
         required: true
-        default: false
       mirrors:
         type: string
         required: true
-        default: 'buzzheavier'
       dry_run:
         type: boolean
         required: true
-        default: false
       release_state:
         type: string
         required: true
-        default: 'release'
       options:
         type: string
         required: false
@@ -156,14 +151,21 @@ jobs:
   build:
     name: ${{ inputs.build }} (${{ inputs.arch }}, ${{ inputs.language }})
     runs-on: windows-latest
+    permissions:
+      contents: read
     timeout-minutes: 360
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      artifact: ${{ steps.stage.outputs.artifact-id }}
+      force: ${{ steps.resolve.outputs.force }}
     env:
-      GH_TOKEN: ${{ github.token }}
       UUP_WORK_DIR: D:\uupwork
 
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       # ------------------------------------------------------------------ 1
       - name: Resolve build
@@ -202,42 +204,17 @@ jobs:
         shell: pwsh
         timeout-minutes: 5
         env:
+          EXPECTED_TAG: ${{ inputs.expected_tag }}
+          PREVIEW: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.resolve.outputs.tag }}
           FORCE_FLAG: ${{ steps.resolve.outputs.force }}
         run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = $env:TAG
-          if (-not $tag) { Write-Error 'no tag resolved'; exit 1 }
-          $force = ($env:FORCE_FLAG -eq 'True')
-          $exists = $false
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) { $exists = $true }
-          if ($exists -and -not $force) {
-            "skip=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Output "Release $tag already exists - skipping (use options force=true to rebuild)."
-            exit 0
-          }
-          if ($exists -and $force) {
-            Write-Output "Force rebuild: deleting existing release $tag"
-            gh release delete $tag --yes
-          }
-          # remove a leftover tag without a release (only meaningful when force)
-          gh api "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" *> $null
-          if ($LASTEXITCODE -eq 0 -and $force) {
-            Write-Output "Deleting leftover tag $tag"
-            gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/git/refs/tags/$tag" *> $null
-          }
-          "skip=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          Write-Output "No existing release for $tag - proceeding."
-          exit 0
-
-      - name: Stop summary (already published)
-        if: steps.check.outputs.skip == 'true'
-        shell: pwsh
-        run: |
-          $tag = "${{ steps.resolve.outputs.tag }}"
-          $body = "## Already published`n`nRelease ``$tag`` already exists - nothing was rebuilt. To force a rebuild, set ``force=true`` in the options input.`n"
-          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $body -Encoding utf8
+          Import-Module ./scripts/Common.psm1
+          if (!$env:TAG -or ($env:EXPECTED_TAG -and $env:EXPECTED_TAG -ne $env:TAG)) { throw 'Unexpected build tag' }
+          $skip = $env:PREVIEW -ne 'true' -and $env:FORCE_FLAG -ne 'True' -and (Test-UupReleaseReady (Get-UupRelease $env:TAG))
+          "skip=$($skip.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          if ($skip) { "Already published $env:TAG" >> $env:GITHUB_STEP_SUMMARY }
           exit 0
 
       # ------------------------------------------------------------------ 3
@@ -252,26 +229,65 @@ jobs:
         if: steps.check.outputs.skip != 'true' && inputs.dry_run != true
         id: convert
         shell: pwsh
-        timeout-minutes: 330
-        run: ./scripts/Invoke-UupConvert.ps1 -AttemptTimeoutMin 150
+        timeout-minutes: 185
+        run: ./scripts/Invoke-UupConvert.ps1 -AttemptTimeoutMin 90
 
       # ------------------------------------------------------------------ 5
-      - name: Publish (buzzheavier + release)
+      - name: Verify ISO and prepare release files
         if: steps.check.outputs.skip != 'true' && inputs.dry_run != true
         shell: pwsh
-        timeout-minutes: 200
+        timeout-minutes: 110
         env:
           UUP_ISO_PATH: ${{ steps.convert.outputs.isoPath }}
         run: ./scripts/Publish-UupIso.ps1
+
+      - name: Stage release files
+        id: stage
+        if: steps.check.outputs.skip != 'true' && !inputs.dry_run
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ steps.resolve.outputs.tag }}-${{ github.run_attempt }}
+          path: D:/uupwork/release-data/
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       # ------------------------------------------------------------------ 6
       - name: Upload logs on failure
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: uup-failure-logs-${{ github.run_id }}
+          name: uup-failure-logs-${{ steps.resolve.outputs.tag }}-${{ github.run_attempt }}
           path: |
             D:/uupwork/aria2_download.log
             D:/uupwork/ConvertConfig.ini
           if-no-files-found: ignore
           retention-days: 7
+
+  publish:
+    needs: build
+    if: "!inputs.dry_run && needs.build.outputs.artifact != ''"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 90
+    concurrency:
+      group: publish-${{ needs.build.outputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/release-data
+      - name: Publish verified assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          FORCE_FLAG: ${{ needs.build.outputs.force }}
+          RELEASE_STATE: ${{ inputs.release_state }}
+        run: ./scripts/Complete-UupRelease.ps1

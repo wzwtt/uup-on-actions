@@ -171,7 +171,7 @@ Free-form overrides for individual conversion parameters; see the next section.
 
 ## Advanced conversion options
 
-The `options` input accepts newline-separated `Key=Value` records. Keys are case-insensitive; boolean values accept `true/false/1/0/yes/no`. Keys are validated against a fixed whitelist — an unknown key terminates the run and reports the list of valid keys. Lines beginning with `#` are comments. All keys are written into the converter's `ConvertConfig.ini`.
+In the GitHub form, enter `cleanup=true;netfx3=true` on one line. API and watch configurations also accept newline-separated `Key=Value` records. Keys are case-insensitive. Boolean values accept `true/false/1/0/yes/no`. Unknown keys stop the build. Lines starting with `#` are comments.
 
 ### `[convert-UUP]` parameters
 
@@ -211,7 +211,7 @@ Effective when virtual editions are enabled.
 
 | Key | Default | Description |
 |---|---|---|
-| `vdeletedsource` | `false` | Delete the source WIM after virtual conversion. |
+| `vdeletedsource` / `vDeleteSource` | `false` | With virtual editions enabled, remove the base images and verify only the requested virtual image count. |
 | `vpreserve` | `false` | Preserve intermediate files. |
 | `vsorteditions` | `false` | Sort virtual editions alphabetically. |
 
@@ -219,7 +219,7 @@ Effective when virtual editions are enabled.
 
 | Key | Default | Description |
 |---|---|---|
-| `force` | `false` | Rebuild when a release with the same tag exists: the existing release and tag are deleted before the build. |
+| `force` | `false` | Upload new assets before updating the release notes. The tag and older files remain intact. Dry runs never publish. |
 | `tag_suffix` | *(empty)* | Append a custom suffix to the release tag. |
 
 Example:
@@ -244,15 +244,15 @@ tag_suffix=test
 | language | `zh-cn` | Always |
 | editions | `core-professional` | Always (alphabetically sorted) |
 | `all` | `all` | The selection was given as `all`; the expanded set is recorded in the release notes |
-| `+ve` | `+ve` | Virtual editions enabled |
+| `+ve` | `+ve` | All virtual editions. Explicit subsets add a 12-digit hexadecimal digest of the sorted selection. |
 | option hash | `-5ea0` | Any conversion option differing from the default combination; a four-hex-digit digest of the option set |
 | suffix | `-hotfix` | `tag_suffix` supplied |
 
-A run resolving to an existing tag terminates early; an existing release is only rebuilt when `force=true`. The tag is computed from the requested selection rather than from the expanded edition set, so that the watch cycle can derive the same tag without querying the edition list, and so that repeated cycles remain idempotent.
+The watcher retries legacy metadata-only releases when the target is still current. Use `force=true` to replace a working release. On replacement, follow the filenames in the updated notes. New metadata files carry the run ID and attempt number.
 
 ## Scheduled monitoring
 
-`watch.yml` runs three times a day (01:00, 09:00 and 17:00 +0800). How often the catalogue is checked is a property of the cron cadence alone — there is no additional time-window gating; idempotent tags make overlapping cycles harmless, so the cadence can be adjusted freely in the workflow file.
+`watch.yml` runs at 01:00, 09:00 and 17:00 UTC, corresponding to 09:00, 17:00 and 01:00 the next day in Beijing. The plan pins each build to its resolved GUID.
 
 ### Configuration
 
@@ -342,7 +342,7 @@ Peak disk usage on the runner is 25–35 GB (payload, image, temporary files); f
 | ISO below 1 GiB | Rejected prior to publication as a suspected incomplete conversion. |
 | Structurally broken image | The finished ISO is mounted before publication; missing boot files or an image store whose entry count does not match the edition selection terminate the run. |
 | Split volumes (`release+buzzheavier`) | The archive is integrity-tested with `7z t` before it is attached; a corrupt archive is not published. |
-| Mirror upload failure | The release is still created; the run summary records the error. The upload response digest is compared against the local digest to verify transfer integrity. |
+| Mirror upload failure | A mismatched SHA-256 counts as a failed upload. Publish only if verified split volumes are available. Otherwise fail so the next cycle can retry. |
 | Invalid watch configuration file | The cycle terminates with the parser error; built-in defaults apply when the branch or file is absent. |
 | Any step failure | `aria2_download.log` and `ConvertConfig.ini` are attached as an artifact retained for 7 days. |
 
@@ -357,10 +357,12 @@ scripts/Common.psm1                Logging, HTTP retry, option schema, tag compu
 scripts/Resolve-UupBuild.ps1      Stage 1 — input resolution and tag computation
 scripts/New-UupPackage.ps1        Stage 2 — package generation, patching, dependency pre-fetch, pre-flight
 scripts/Invoke-UupConvert.ps1     Stage 3 — payload download, conversion, verification
-scripts/Publish-UupIso.ps1        Stage 4 — image verification, digest, mirror upload, release creation, summary
+scripts/Publish-UupIso.ps1        Verify ISO, upload mirror and stage files
+scripts/Complete-UupRelease.ps1   Publish from a separate runner with write access
 scripts/Watch-UupBuilds.ps1       Scheduled cycle — target resolution and matrix planning
 scripts/Summarise-UupCycle.ps1    Scheduled cycle — outcome aggregation after the builds
 tests/Common.Tests.ps1            Pester unit tests for the pure logic in Common.psm1
+tests/Safety.Tests.ps1            Build and release regression tests
 
 watch branch (orphan):
 uup-watch.json                     Scheduled-monitoring configuration
@@ -373,5 +375,3 @@ Released under the [MIT License](LICENSE). The license applies to the pipeline c
 ## Legal notice
 
 The images produced by this pipeline are for evaluation purposes only. They are not supported by Microsoft Corporation, and this project is not affiliated with Microsoft. Content is retrieved from uupdump.net and Microsoft update servers; the terms of those services apply.
-
-> AI生成

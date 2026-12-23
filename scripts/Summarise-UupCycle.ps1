@@ -48,10 +48,9 @@ foreach ($e in $entries) {
     $isDraft = $false
     $isPre = $false
     if ($hasGh) {
-        $out = & gh release view $tag --json isDraft,isPrerelease,url 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) {
-            $rel = ([string]$out | ConvertFrom-Json)
-            $found = $true
+        $rel = Get-UupRelease $tag
+        $found = Test-UupReleaseReady $rel
+        if ($found) {
             $isDraft = [bool]$rel.isDraft
             $isPre = [bool]$rel.isPrerelease
             $url = [string]$rel.url

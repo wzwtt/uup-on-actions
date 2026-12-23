@@ -74,8 +74,7 @@ function Test-ReleaseExists {
        `gh release create`, so tag existence == release existence here). #>
     param([string]$Repo, [string]$Tag)
     if (Get-Command gh -ErrorAction SilentlyContinue) {
-        & gh api ('repos/{0}/releases/tags/{1}' -f $Repo, $Tag) *> $null
-        return ($LASTEXITCODE -eq 0)
+        return (Test-UupReleaseReady (Get-UupRelease $Tag))
     }
     $git = (Get-Command git.exe -ErrorAction SilentlyContinue).Source
     if (-not $git) {
@@ -119,6 +118,7 @@ foreach ($t in $targets) {
 
     $editionsList = ConvertTo-List $editions
     $virtualList = @(ConvertTo-List $virtual)
+    if ($editions.Trim() -eq '*') { $editionsList = @('all') }
     $optionsMap = ConvertFrom-OptionsText $options
     $defaults = Get-UupDefaultOptions
     $finalOptions = Merge-UupOptions -Defaults $defaults -EsdInput $esd -UserOptions $optionsMap
@@ -135,7 +135,7 @@ foreach ($t in $targets) {
     }
     Write-Log ("  -> {0}: NEW, queueing build" -f $tag)
     $include += [ordered]@{
-        build            = $spec
+        build            = $found.guid
         arch             = $arch
         language         = $language
         editions         = $editions

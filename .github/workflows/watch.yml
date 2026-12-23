@@ -13,7 +13,7 @@ name: Watch new builds
 
 on:
   schedule:
-    - cron: '0 1,9,17 * * *'   # three cycles a day (01:00 / 09:00 / 17:00 +0800); the cadence controls the load
+    - cron: '0 1,9,17 * * *'   # UTC 01/09/17 = Beijing 09/17/01 (+1 day)
   workflow_dispatch:
     inputs:
       plan_only:
@@ -27,6 +27,8 @@ permissions:
 
 jobs:
   plan:
+    permissions:
+      contents: read
     name: Check for new builds
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -40,17 +42,17 @@ jobs:
       - name: Fetch monitoring configuration
         shell: pwsh
         run: |
-          git fetch --depth=1 origin watch
-          if ($LASTEXITCODE -eq 0) {
-            git show origin/watch:uup-watch.json > $env:RUNNER_TEMP/uup-watch.json
-            if ($LASTEXITCODE -eq 0) {
-              "WATCH_CONFIG=$env:RUNNER_TEMP/uup-watch.json" >> $env:GITHUB_ENV
-            } else {
-              Write-Warning 'uup-watch.json not found on the watch branch - built-in defaults apply'
-            }
-          } else {
-            Write-Warning 'watch branch not found - built-in defaults apply'
-          }
+          git ls-remote --exit-code --heads origin refs/heads/watch > $null
+          if ($LASTEXITCODE -eq 2) { Write-Warning 'No watch branch, using defaults'; exit 0 }
+          if ($LASTEXITCODE) { throw 'Cannot query watch branch' }
+          git fetch --depth=1 origin refs/heads/watch
+          if ($LASTEXITCODE) { throw 'Cannot fetch watch branch' }
+          $file = git ls-tree --name-only FETCH_HEAD -- uup-watch.json
+          if ($LASTEXITCODE) { throw 'Cannot read watch tree' }
+          if (!$file) { Write-Warning 'No watch file, using defaults'; exit 0 }
+          git show FETCH_HEAD:uup-watch.json > $env:RUNNER_TEMP/uup-watch.json
+          if ($LASTEXITCODE) { throw 'Cannot read config' }
+          "WATCH_CONFIG=$env:RUNNER_TEMP/uup-watch.json" >> $env:GITHUB_ENV
 
       - name: Watch
         id: watch
@@ -72,6 +74,7 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     uses: ./.github/workflows/build-iso.yml
     with:
+      expected_tag: ${{ matrix.tag }}
       build: ${{ matrix.build }}
       arch: ${{ matrix.arch }}
       language: ${{ matrix.language }}
@@ -86,6 +89,8 @@ jobs:
       contents: write
 
   summary:
+    permissions:
+      contents: read
     name: Summarise cycle
     needs: [plan, build]
     if: always() && needs.plan.outputs.count != '0' && needs.plan.outputs.count != '' && !inputs.plan_only

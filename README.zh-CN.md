@@ -171,7 +171,7 @@ spec 显式指定产品线或更新通道；“最新”内在于形式本身—
 
 ## 高级转换选项
 
-`options` 输入接受以换行分隔的 `Key=Value` 记录。键名不区分大小写；布尔值接受 `true/false/1/0/yes/no`。键依据固定白名单校验——未知键将终止运行并列出全部合法键。以 `#` 起始的行视为注释。全部键写入转换器的 `ConvertConfig.ini`。
+手动运行时，在 `options` 单行框填入 `cleanup=true;netfx3=true`，用英文分号分隔各项。API 和监测配置也支持换行分隔。键名不区分大小写，布尔值接受 `true/false/1/0/yes/no`。未知键会终止运行。以 `#` 开头的行是注释。
 
 ### `[convert-UUP]` 段参数
 
@@ -211,7 +211,7 @@ spec 显式指定产品线或更新通道；“最新”内在于形式本身—
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `vdeletedsource` | `false` | 虚拟转换后删除源 WIM。 |
+| `vdeletedsource` / `vDeleteSource` | `false` | 启用虚拟版本时移除基础版本，校验只统计虚拟版本。没有虚拟版本时仍校验基础版本。 |
 | `vpreserve` | `false` | 保留中间文件。 |
 | `vsorteditions` | `false` | 虚拟版本按字母排序。 |
 
@@ -219,7 +219,7 @@ spec 显式指定产品线或更新通道；“最新”内在于形式本身—
 
 | 键 | 默认 | 说明 |
 |---|---|---|
-| `force` | `false` | 同名 Release 存在时强制重建：先删除既有 Release 与标签再构建。 |
+| `force` | `false` | 先上传新文件，再更新发布说明。原标签及旧文件保留。预演不会发布。 |
 | `tag_suffix` | （空） | 为 Release 标签附加自定义后缀。 |
 
 示例：
@@ -244,15 +244,15 @@ tag_suffix=test
 | 语言 | `zh-cn` | 恒有 |
 | 版本 | `core-professional` | 恒有（按字母排序） |
 | `all` | `all` | 版本以 `all` 给出时出现；展开后的集合记录于 Release 说明 |
-| `+ve` | `+ve` | 启用虚拟版本 |
+| `+ve` | `+ve` | 全部虚拟版本。指定子集时另附排序后计算的 12 位十六进制摘要。 |
 | 选项哈希 | `-5ea0` | 任一转换选项偏离默认组合时出现；为选项集的四位十六进制摘要 |
 | 后缀 | `-hotfix` | 提供了 `tag_suffix` |
 
-解析结果与既有标签一致的运行将提前终止；仅当 `force=true` 时对既有 Release 予以重建。标签依据所请求的选择而非展开后的版本集合计算，以便监测周期在未查询版本列表的情形下推导出相同的标签，并使相邻周期间的判定保持幂等。
+监测会重试当前目标中仅含元数据且上传失败的旧发布。重建已有可用发布请用 `force=true`。更新后的元数据文件名带运行编号和尝试次数，请按最新版发布说明选择文件。
 
 ## 定时监测
 
-`watch.yml` 每日运行三次（01:00、09:00、17:00，均为 +0800）。目录检查的频率仅由 cron 周期决定——不存在额外的时间窗口判定；标签幂等使重叠周期无害，因此可在工作流文件中自由调整周期。
+`watch.yml` 在 UTC 01:00、09:00、17:00 运行，分别对应北京时间 09:00、17:00、次日 01:00。监测计划会固定本次构建的 GUID。
 
 ### 配置
 
@@ -342,7 +342,7 @@ tag_suffix=test
 | ISO 低于 1 GiB | 视为疑似不完整转换，在发布前拒绝。 |
 | 结构性损坏的镜像 | 发布前挂载成品 ISO；引导文件缺失或镜像库条目数与所选版本不一致时终止运行。 |
 | 分卷（`release+buzzheavier`） | 附着前先以 `7z t` 测试分卷完整性；损坏的分卷不予发布。 |
-| 镜像上传失败 | Release 照常创建；运行摘要记录错误。上传响应中的摘要与本地摘要比对以验证传输完整性。 |
+| 镜像上传失败 | 服务端返回的 SHA-256 不匹配也视为失败。仅在有已验证分卷时继续发布，否则构建失败，允许下次监测重试。 |
 | 监测配置文件非法 | 该周期以解析错误终止；分支或文件缺失时采用内置默认值。 |
 | 任意步骤失败 | `aria2_download.log` 与 `ConvertConfig.ini` 以保留 7 天的工件形式附带。 |
 
@@ -357,10 +357,12 @@ scripts/Common.psm1                日志、HTTP 重试、选项模式、标签�
 scripts/Resolve-UupBuild.ps1      阶段一——输入解析与标签计算
 scripts/New-UupPackage.ps1        阶段二——下载包生成、修补、依赖预取、预检
 scripts/Invoke-UupConvert.ps1     阶段三——载荷下载、转换、校验
-scripts/Publish-UupIso.ps1        阶段四——镜像验证、摘要、镜像上传、Release 创建、摘要输出
+scripts/Publish-UupIso.ps1        验证 ISO、上传镜像并准备发布文件
+scripts/Complete-UupRelease.ps1   在独立运行器上写入 Release
 scripts/Watch-UupBuilds.ps1       定时周期——目标解析与矩阵规划
 scripts/Summarise-UupCycle.ps1    定时周期——构建结束后的结果汇总
 tests/Common.Tests.ps1            Common.psm1 纯逻辑的 Pester 单元测试
+tests/Safety.Tests.ps1            发布与构建回归测试
 
 watch 分支（孤儿）：
 uup-watch.json                     定时监测配置
@@ -373,5 +375,3 @@ uup-watch.json                     定时监测配置
 ## 法律声明
 
 本流水线产出的镜像仅限评估用途，不受 Microsoft Corporation 支持，本项目与 Microsoft 无关联。内容取自 uupdump.net 与微软更新服务器；相关服务的条款适用。
-
-> AI生成

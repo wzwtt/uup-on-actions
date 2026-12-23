@@ -1,8 +1,9 @@
 name: CI
 
 on:
+  pull_request:
   push:
-    paths: ['scripts/**', 'tests/**', '.github/workflows/ci.yml']
+    paths: ['scripts/**', 'tests/**', '.github/workflows/*.yml']
   workflow_dispatch:
 
 permissions:
